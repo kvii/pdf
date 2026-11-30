@@ -671,7 +671,7 @@ func (g gstate) text(w0 float64, tr int, ch rune) Text {
 
 	m := g.Tm.mul(g.CTM)
 	a, b, c, d, e, f := m[0][0], m[0][1], m[1][0], m[1][1], m[2][0], m[2][1]
-	size := math.Sqrt(a*a+b*b) * g.Tfs * g.Th
+	size := math.Hypot(a, b) * g.Tfs * g.Th
 
 	return Text{
 		Font:     font,
@@ -680,7 +680,7 @@ func (g gstate) text(w0 float64, tr int, ch rune) Text {
 		X:        e,
 		Y:        f + g.Trise,
 		W:        w0 / 1000 * size,
-		H:        math.Sqrt(c*c+d*d) * g.Tfs,
+		H:        math.Hypot(c, d) * g.Tfs,
 		S:        string(ch),
 	}
 }
