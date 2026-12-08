@@ -313,7 +313,7 @@ func (f Font) getEncoder() TextEncoding {
 			return &byteEncoder{&pdfDocEncoding}
 		case "UniGB-UCS2-H":
 			return &ucs2Encoder{}
-		case "GBK-EUC-H":
+		case "GBK-EUC-H", "GBK-EUC-V":
 			return newGBKEncoder()
 		case "UniGB-UTF16-H":
 			return &ucs2Encoder{}
@@ -396,6 +396,8 @@ type xTextEncoder struct {
 }
 
 func (e *xTextEncoder) Decode(raw string) (text string) {
+	// Official decoders generally do not return errors
+	// when they encounter bad bytes, so the fallback is rarely triggered.
 	var err error
 	text, err = e.decoder.String(raw)
 	if err != nil {
