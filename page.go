@@ -6,10 +6,12 @@ package pdf
 
 import (
 	"bytes"
+	"cmp"
 	"errors"
 	"fmt"
 	"io"
 	"math"
+	"slices"
 	"sort"
 	"strings"
 
@@ -120,7 +122,7 @@ func (p Page) XObject(name string) XObject {
 
 // Font returns the font with the given name associated with the page.
 func (p Page) Font(name string) Font {
-	return Font{p.Resources().Key("Font").Key(name), nil}
+	return Font{p.Resources().Key("Font").Key(name), nil, nil}
 }
 
 // A XObject represent a xobject in a PDF file.
@@ -156,7 +158,7 @@ func (x XObject) XObject(name string) XObject {
 
 // Font returns the font with the given name associated with the object.
 func (x XObject) Font(name string) Font {
-	return Font{x.Resources().Key("Font").Key(name), nil}
+	return Font{x.Resources().Key("Font").Key(name), nil, nil}
 }
 
 // GetPlainText returns the XObject's all text without format.
@@ -237,8 +239,9 @@ func (x XObject) content(prefix string, g gstate, st map[objptr]struct{}) Conten
 // A Font represent a font in a PDF file.
 // The methods interpret a Font dictionary stored in V.
 type Font struct {
-	V   Value
-	enc TextEncoding
+	V       Value
+	enc     TextEncoding
+	metrics *fontMetrics
 }
 
 // BaseFont returns the font's name (BaseFont property).
@@ -267,14 +270,133 @@ func (f Font) Widths() []float64 {
 	return out
 }
 
+func (f Font) loadMetrics() *fontMetrics {
+	switch t := f.V.Key("Subtype").Name(); t {
+	case "Type1", "MMType1", "TrueType":
+		// TODO: Standard 14 fonts have built-in metrics.
+		fd := f.V.Key("FontDescriptor")
+		if fd.IsNull() {
+			return &fontMetrics{scale: 1, defaultWidth: 1}
+		}
+		return &fontMetrics{
+			scale:        0.001,
+			defaultWidth: fd.Key("MissingWidth").Float64(),
+			ranges: []fontRange{
+				makeWidthsRange(f.V.Key("FirstChar"), f.V.Key("Widths")),
+			},
+		}
+
+	case "Type3":
+		return &fontMetrics{
+			scale:        f.V.Key("FontMatrix").Index(0).Float64(),
+			defaultWidth: 0,
+			ranges: []fontRange{
+				makeWidthsRange(f.V.Key("FirstChar"), f.V.Key("Widths")),
+			},
+		}
+
+	case "Type0":
+		// TODO: Support /DW2 and /W2 for vertical writing fonts.
+		var m fontMetrics
+		m.scale = 0.001
+		df := f.V.Key("DescendantFonts").Index(0)
+		if dw := df.Key("DW"); dw.IsNull() {
+			m.defaultWidth = 1000
+		} else {
+			m.defaultWidth = dw.Float64()
+		}
+
+		w := df.Key("W")
+		for i := 0; i < w.Len(); {
+			// c [w1, w2, ... wn]
+			if i+1 < w.Len() && w.Index(i+1).Kind() == Array {
+				rg := makeWidthsRange(w.Index(i), w.Index(i+1))
+				m.ranges = append(m.ranges, rg)
+				i += 2
+				continue
+			}
+			// c-first c-last w
+			if i+2 < w.Len() {
+				rg := makeWidthRange(w.Index(i), w.Index(i+1), w.Index(i+2))
+				m.ranges = append(m.ranges, rg)
+				i += 3
+				continue
+			}
+			break
+		}
+		slices.SortStableFunc(m.ranges, func(a, b fontRange) int {
+			if v := cmp.Compare(a.first, b.first); v != 0 {
+				return v
+			}
+			return cmp.Compare(a.last, b.last)
+		})
+
+		return &m
+
+	default:
+		if DebugOn {
+			println("Unknown font subtype:", t)
+		}
+		return &fontMetrics{scale: 1, defaultWidth: 1}
+	}
+}
+
+type fontMetrics struct {
+	scale        float64
+	defaultWidth float64
+	ranges       []fontRange
+}
+
+func (m fontMetrics) width(code int) float64 {
+	i, ok := slices.BinarySearchFunc(m.ranges, code, func(r fontRange, code int) int {
+		if code < r.first {
+			return 1
+		}
+		if code > r.last {
+			return -1
+		}
+		return 0
+	})
+	if !ok {
+		return m.defaultWidth * m.scale
+	}
+	r := m.ranges[i]
+	if r.widths != nil {
+		return r.widths[code-r.first] * m.scale
+	}
+	return r.width * m.scale
+}
+
+func makeWidthsRange(first, widths Value) (r fontRange) {
+	r.first = int(first.Int64())
+	r.last = r.first + widths.Len() - 1
+	r.widths = make([]float64, widths.Len())
+	for i := 0; i < widths.Len(); i++ {
+		r.widths[i] = widths.Index(i).Float64()
+	}
+	return
+}
+
+func makeWidthRange(first, last, width Value) (r fontRange) {
+	r.first = int(first.Int64())
+	r.last = int(last.Int64())
+	r.width = width.Float64()
+	return
+}
+
+type fontRange struct {
+	first  int
+	last   int
+	width  float64
+	widths []float64
+}
+
 // Width returns the width of the given code point.
 func (f Font) Width(code int) float64 {
-	first := f.FirstChar()
-	last := f.LastChar()
-	if code < first || last < code {
-		return 0
+	if f.metrics == nil {
+		f.metrics = f.loadMetrics()
 	}
-	return f.V.Key("Widths").Index(code - first).Float64()
+	return f.metrics.width(code)
 }
 
 // Encoder returns the encoding between font code point sequences and UTF-8.
@@ -681,7 +803,7 @@ func (g gstate) text(w0 float64, tr int, ch rune) Text {
 		Tr:       tr,
 		X:        e,
 		Y:        f + g.Trise,
-		W:        w0 / 1000 * size,
+		W:        w0 * size,
 		H:        math.Hypot(c, d) * g.Tfs,
 		S:        string(ch),
 	}
@@ -1027,13 +1149,14 @@ func parseContent(c container) (r Content) {
 		for _, ch := range decoded {
 			var w0 float64
 			if n < len(s) {
+				// TODO: Typo0 font's unit is 2-bytes-width.
 				w0 = c.g.Tf.Width(int(s[n]))
 			}
 			n++
 
 			r.Text = append(r.Text, c.g.text(w0, c.g.Tmode, ch))
 
-			tx := w0/1000*c.g.Tfs + c.g.Tc
+			tx := w0*c.g.Tfs + c.g.Tc
 			tx *= c.g.Th
 			c.g.Tm = matrix{{1, 0, 0}, {0, 1, 0}, {tx, 0, 1}}.mul(c.g.Tm)
 		}
