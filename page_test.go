@@ -153,9 +153,13 @@ func TestTextHorizontalSort(t *testing.T) {
 func TestFontAccessors(t *testing.T) {
 	f := Font{V: testValue(dict{
 		name("BaseFont"):  name("Helvetica"),
+		name("Subtype"):   name("Type1"),
 		name("FirstChar"): int64(32),
 		name("LastChar"):  int64(33),
 		name("Widths"):    array{int64(250), int64(500)},
+		name("FontDescriptor"): dict{
+			name("MissingWidth"): int64(0),
+		},
 	})}
 
 	if f.BaseFont() != "Helvetica" {
@@ -168,7 +172,7 @@ func TestFontAccessors(t *testing.T) {
 	if got := f.Widths(); !reflect.DeepEqual(got, want) {
 		t.Fatalf("Widths() = %v, want %v", got, want)
 	}
-	if f.Width(32) != 250 || f.Width(33) != 500 {
+	if f.Width(32) != 0.25 || f.Width(33) != 0.5 {
 		t.Fatal("Width() returned wrong value for in-range code")
 	}
 	if f.Width(31) != 0 || f.Width(34) != 0 {
